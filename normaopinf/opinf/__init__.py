@@ -4,6 +4,8 @@ import os
 from copy import deepcopy
 from normaopinf.opinf.multi_reg import multi_regselect
 from normaopinf.opinf.exact_neumann import subtract_projected_neumann_force
+from normaopinf.opinf._mass_matrix import SparseMatrixWeightedL2Orthogonalizer, component_mass_blocks, prepare_mass_matrix
+from scipy import sparse
 
 import numpy as np
 import opinf
@@ -835,9 +837,14 @@ def get_processed_snapshots(opinf_settings):
   if exact_neumann:
     snapshots_dict['applied_neumann_force'] = np.stack(applied_neumann_forces, axis=2)
   if "mass-file" in opinf_settings:
-    snapshots_dict["mass_matrix"] = normaopinf.readers.read_mass_matrix_csv(
-      opinf_settings["mass-file"]
-    )
+    mass_path = opinf_settings["mass-file"]
+    if str(mass_path).lower().endswith(".npz"):
+      snapshots_dict["mass_matrix"] = normaopinf.readers.read_mass_matrix_npz(mass_path)
+    elif str(mass_path).lower().endswith((".mm", ".mtx")):
+      from scipy.io import mmread
+      snapshots_dict["mass_matrix"] = sparse.csc_matrix(mmread(mass_path))
+    else:
+      snapshots_dict["mass_matrix"] = normaopinf.readers.read_mass_matrix_csv(mass_path)
 
 
   return snapshots_dict
@@ -1024,37 +1031,23 @@ def make_opinf_model_from_snapshots_dict(snapshots_dict, opinf_settings):
     snapshot_shape = np.shape(displacement_snapshots)
     reshaped_snapshots = np.reshape(displacement_snapshots,(snapshot_shape[0],snapshot_shape[1],snapshot_shape[2]*snapshot_shape[3]) )
     mass_matrix = snapshots_dict.get("mass_matrix")
-    mass_matrix_dense = None
+    mass_matrix_component_major = None
     if mass_matrix is not None:
-        if hasattr(mass_matrix, "toarray"):
-            mass_matrix_dense = mass_matrix.toarray()
-        elif isinstance(mass_matrix, normaopinf.readers.COOData):
-            mass_matrix_dense = np.zeros(mass_matrix.shape)
-            for r, c, v in zip(mass_matrix.rows, mass_matrix.cols, mass_matrix.vals):
-                mass_matrix_dense[r, c] = v
+        if isinstance(mass_matrix, normaopinf.readers.COOData):
+            mass_matrix = sparse.coo_matrix((mass_matrix.vals, (mass_matrix.rows, mass_matrix.cols)),
+                                            shape=mass_matrix.shape).tocsc()
         else:
-            mass_matrix_dense = mass_matrix
-        n_vars = displacement_snapshots.shape[0]
-        n_nodes = displacement_snapshots.shape[1]
-        expected_size = n_vars * n_nodes
-        if mass_matrix_dense.shape[0] == expected_size and mass_matrix_dense.shape[1] == expected_size:
-            # Convert interleaved (node-major) mass matrix to component-major ordering.
-            perm = np.empty(expected_size, dtype=int)
-            for node in range(n_nodes):
-                for var in range(n_vars):
-                    comp_idx = var * n_nodes + node
-                    inter_idx = node * n_vars + var
-                    perm[comp_idx] = inter_idx
-            mass_matrix_dense = mass_matrix_dense[np.ix_(perm, perm)]
-            assert np.allclose(np.diag(mass_matrix_dense)[0:n_nodes],np.diag(mass_matrix_dense)[n_nodes:2*n_nodes])
-
-
+            mass_matrix = sparse.csc_matrix(mass_matrix)
+        mass_matrix_component_major = prepare_mass_matrix(
+            mass_matrix, displacement_snapshots.shape[0], displacement_snapshots.shape[1])
+        if not np.isfinite(mass_matrix_component_major.data).all():
+            raise ValueError("Mass matrix contains non-finite values")
 
     tspace_energy = np.zeros(0)
     if opinf_settings['trial-space-splitting-type'] == "combined":
-        if mass_matrix_dense is not None:
-            orthogonalizer = romtools.vector_space.utils.EuclideanMatrixWeightedL2Orthogonalizer(
-                mass_matrix_dense
+        if mass_matrix_component_major is not None:
+            orthogonalizer = SparseMatrixWeightedL2Orthogonalizer(
+                mass_matrix_component_major
             )
         else:
             orthogonalizer = romtools.vector_space.utils.EuclideanL2Orthogonalizer()
@@ -1070,18 +1063,13 @@ def make_opinf_model_from_snapshots_dict(snapshots_dict, opinf_settings):
 
     elif opinf_settings['trial-space-splitting-type'] == 'split':
         trial_spaces = []
-        if mass_matrix_dense is not None:
-            n_by_3 = int(mass_matrix_dense.shape[0] / 3)
-            mass_matrix_single = mass_matrix_dense[0:n_by_3, 0:n_by_3]
+        mass_blocks = (component_mass_blocks(mass_matrix_component_major, displacement_snapshots.shape[1])
+                       if mass_matrix_component_major is not None else None)
         for i in range(0,3):
-            if mass_matrix_dense is not None:
-                orthogonalizer = romtools.vector_space.utils.EuclideanMatrixWeightedL2Orthogonalizer(
-                    mass_matrix_single
-                )
+            if mass_blocks is not None:
+                orthogonalizer = SparseMatrixWeightedL2Orthogonalizer(mass_blocks[i])
             else:
                 orthogonalizer = romtools.vector_space.utils.EuclideanL2Orthogonalizer()
-
-        for i in range(0,3):
             trial_space = romtools.VectorSpaceFromPOD(snapshots=reshaped_snapshots[i:i+1],
                                             truncater=my_truncater,
                                             shifter = None,
@@ -1101,10 +1089,10 @@ def make_opinf_model_from_snapshots_dict(snapshots_dict, opinf_settings):
         print('trial-space-splitting-type not found')
 
 
-    if mass_matrix_dense is not None:
+    if mass_matrix_component_major is not None:
         basis = trial_space.get_basis()
         basis_matrix = basis.reshape(basis.shape[0] * basis.shape[1], basis.shape[2])
-        gram = basis_matrix.T @ (mass_matrix_dense @ basis_matrix)
+        gram = basis_matrix.T @ (mass_matrix_component_major @ basis_matrix)
         assert np.allclose(
             gram, np.eye(gram.shape[0]), rtol=1e-6, atol=1e-6
         ), "Trial-space basis is not mass-orthonormal"
@@ -1115,10 +1103,9 @@ def make_opinf_model_from_snapshots_dict(snapshots_dict, opinf_settings):
 
 
 
-    uhat = romtools.rom.optimal_l2_projection(reshaped_snapshots,trial_space)
-    if mass_matrix_dense is not None:
+    if mass_matrix_component_major is not None:
         uhat = romtools.rom.optimal_l2_projection(
-            reshaped_snapshots, trial_space, weighting_matrix=mass_matrix_dense
+            reshaped_snapshots, trial_space, weighting_matrix=mass_matrix_component_major
         )
     else:
         uhat = romtools.rom.optimal_l2_projection(reshaped_snapshots, trial_space)
@@ -1126,9 +1113,9 @@ def make_opinf_model_from_snapshots_dict(snapshots_dict, opinf_settings):
 
     snapshot_shape = np.shape(velocity_snapshots)
     reshaped_snapshots = np.reshape(velocity_snapshots,(snapshot_shape[0],snapshot_shape[1],snapshot_shape[2]*snapshot_shape[3]) )
-    if mass_matrix_dense is not None:
+    if mass_matrix_component_major is not None:
         uhat_dots = romtools.rom.optimal_l2_projection(
-            reshaped_snapshots, trial_space, weighting_matrix=mass_matrix_dense
+            reshaped_snapshots, trial_space, weighting_matrix=mass_matrix_component_major
         )
     else:
         uhat_dots = romtools.rom.optimal_l2_projection(reshaped_snapshots, trial_space)
@@ -1137,9 +1124,9 @@ def make_opinf_model_from_snapshots_dict(snapshots_dict, opinf_settings):
     if opinf_settings['acceleration-computation-type'] == 'acceleration-snapshots':
       snapshot_shape = np.shape(acceleration_snapshots)
       reshaped_snapshots = np.reshape(acceleration_snapshots,(snapshot_shape[0],snapshot_shape[1],snapshot_shape[2]*snapshot_shape[3]) )
-      if mass_matrix_dense is not None:
+      if mass_matrix_component_major is not None:
         uhat_ddots = romtools.rom.optimal_l2_projection(
-            reshaped_snapshots, trial_space, weighting_matrix=mass_matrix_dense
+            reshaped_snapshots, trial_space, weighting_matrix=mass_matrix_component_major
         )
       else:
         uhat_ddots = romtools.rom.optimal_l2_projection(reshaped_snapshots, trial_space)
@@ -1149,9 +1136,9 @@ def make_opinf_model_from_snapshots_dict(snapshots_dict, opinf_settings):
       u_ddots = normaopinf.calculus.d2dx2(displacement_snapshots,times,method='2nd-order-uniform-dx')
       snapshot_shape = np.shape(u_ddots)
       reshaped_snapshots = np.reshape(u_ddots,(snapshot_shape[0],snapshot_shape[1],snapshot_shape[2]*snapshot_shape[3]) )
-      if mass_matrix_dense is not None:
+      if mass_matrix_component_major is not None:
         uhat_ddots = romtools.rom.optimal_l2_projection(
-            reshaped_snapshots, trial_space, weighting_matrix=mass_matrix_dense
+            reshaped_snapshots, trial_space, weighting_matrix=mass_matrix_component_major
         )
       else:
         uhat_ddots = romtools.rom.optimal_l2_projection(reshaped_snapshots, trial_space)
@@ -1162,7 +1149,7 @@ def make_opinf_model_from_snapshots_dict(snapshots_dict, opinf_settings):
             raise ValueError('Missing actual applied Neumann force snapshots')
         uhat_ddots = subtract_projected_neumann_force(
             uhat_ddots, trial_space.get_basis(), snapshots_dict['applied_neumann_force'],
-            mass_matrix_dense, free_dofs)
+            mass_matrix_component_major, free_dofs)
         print('Exact Neumann: subtracted projected physical force from acceleration targets')
 
     ####### POLYNOMIAL OPINF MODELS

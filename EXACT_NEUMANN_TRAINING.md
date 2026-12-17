@@ -14,7 +14,7 @@ neumann-forcing: exact-projection
 forcing: false
 trial-space-splitting-type: combined
 acceleration-computation-type: acceleration-snapshots
-mass-file: path/to/physical-consistent-mass.csv
+mass-file: path/to/mass.npz
 architecture:
   model-structure: PsdLagrangianOperator
   n-hidden-layers: 2
@@ -30,3 +30,9 @@ projects the reciprocal physical interface force directly.
 
 This opt-in mode does not implement energy supervision; that is separate work.
 Existing decks retain their prior behavior. End-to-end validation is pending.
+
+Use Norma's `mass matrix file: mass.npz` option on the FOM training
+subdomain and `basis inner product: mass` under the online ROM model.
+Sparse NPZ matrices remain sparse in the offline workflow; legacy CSV and
+Matrix Market are also accepted. The state projection uses the mass metric,
+whereas the applied force projection uses the unweighted transpose of the basis.
