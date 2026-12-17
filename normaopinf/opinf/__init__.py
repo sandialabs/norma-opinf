@@ -670,6 +670,20 @@ def get_bc_sidesets(input_yaml):
   return sidesets
 
 
+def validate_exact_neumann_training_deck(input_yaml):
+  """Restrict targets to the one force that is explicitly subtracted."""
+  bcs = input_yaml.get('boundary conditions', {})
+  if set(bcs) != {'Schwarz DN nonoverlap'}:
+    raise ValueError('Exact Neumann training permits only one Schwarz DN boundary, no additional external loads')
+  entries = bcs['Schwarz DN nonoverlap']
+  if (len(entries) != 1 or entries[0].get('default BC type') != 'Neumann'
+      or entries[0].get('matching') != 'displacement'
+      or entries[0].get('swap BC types', False)):
+    raise ValueError('Exact Neumann training requires fixed Neumann role and displacement matching')
+  if any(key in input_yaml for key in ('body force', 'body forces', 'gravity')):
+    raise ValueError('Exact Neumann training does not support body forces')
+
+
 def get_processed_snapshots(opinf_settings):
 
   # Check that settings are valid
@@ -687,33 +701,36 @@ def get_processed_snapshots(opinf_settings):
   times = None
   exact_neumann = opinf_settings.get('neumann-forcing') == 'exact-projection'
   applied_neumann_forces = []
+  if exact_neumann:
+    validate_exact_neumann_training_deck(input_yaml)
   for i in range(n_training_cases):
     cur_dir = opinf_settings['training-data-directories'][i]
 
-    displacement_snapshots_in, times_in = normaopinf.readers.load_displacement_csv_files(
-      solution_directory=cur_dir,
-      base_name=base_name,
-      skip_files=opinf_settings['training-skip-steps'],
-    )
-    velocity_snapshots_in, _ = normaopinf.readers.load_velocity_csv_files(
-      solution_directory=cur_dir,
-      base_name=base_name,
-      skip_files=opinf_settings['training-skip-steps'],
-    )
-    acceleration_snapshots_in,_ = normaopinf.readers.load_acceleration_csv_files(
-      solution_directory=cur_dir,
-      base_name=base_name,
-      skip_files=opinf_settings['training-skip-steps'],
-    )
-
     if exact_neumann:
-      force_in, force_times = normaopinf.readers.load_applied_neumann_force_csv_files(
+      fields, times_in, free_dofs = normaopinf.readers.load_exact_neumann_snapshots(
         cur_dir, base_name, opinf_settings['training-skip-steps'])
-      if not np.array_equal(force_times, times_in):
-        raise ValueError('Applied Neumann force times differ from displacement times')
+      displacement_snapshots_in = fields['disp']
+      velocity_snapshots_in = fields['velo']
+      acceleration_snapshots_in = fields['acce']
+      force_in = fields['applied-neumann-force']
+    else:
+      displacement_snapshots_in, times_in = normaopinf.readers.load_displacement_csv_files(
+        solution_directory=cur_dir,
+        base_name=base_name,
+        skip_files=opinf_settings['training-skip-steps'],
+      )
+      velocity_snapshots_in, _ = normaopinf.readers.load_velocity_csv_files(
+        solution_directory=cur_dir,
+        base_name=base_name,
+        skip_files=opinf_settings['training-skip-steps'],
+      )
+      acceleration_snapshots_in,_ = normaopinf.readers.load_acceleration_csv_files(
+        solution_directory=cur_dir,
+        base_name=base_name,
+        skip_files=opinf_settings['training-skip-steps'],
+      )
 
-    # Identify which DOFs are free
-    free_dofs = normaopinf.readers.get_free_dofs(solution_directory=cur_dir, base_name=base_name)
+      free_dofs = normaopinf.readers.get_free_dofs(solution_directory=cur_dir, base_name=base_name)
     if i == 0:
       free_dofs_check = free_dofs.copy()
     else:
