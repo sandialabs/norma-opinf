@@ -226,3 +226,40 @@ def get_free_dofs(solution_directory: str, base_name : str) -> np.ndarray:
     N_by_three = int(N/3)
     free_dofs = np.reshape(free_dofs,(3,N_by_three),'F')
     return free_dofs
+
+
+def load_applied_neumann_force_csv_files(solution_directory, base_name, skip_files=1):
+    """Read actual applied nodal forces, aligned by exact stop index."""
+    if skip_files < 1:
+        raise ValueError("training-skip-steps must be positive")
+    names = os.listdir(solution_directory)
+    def by_stop(field):
+        prefix = base_name + "-" + field + "-"
+        result = {}
+        for name in names:
+            if name.startswith(prefix) and name.endswith(".csv"):
+                index = name[len(prefix):-4]
+                if not index.isdigit():
+                    continue
+                stop = int(index)
+                if stop in result:
+                    raise ValueError(f"Duplicate {field} snapshot at stop {stop}")
+                result[stop] = os.path.join(solution_directory, name)
+        return result
+    fields = {name: by_stop(name) for name in
+              ("disp", "velo", "acce", "time", "applied-neumann-force")}
+    stops = sorted(fields["disp"])[::skip_files]
+    if not stops:
+        raise ValueError("No displacement snapshots")
+    for name, paths in fields.items():
+        if sorted(paths)[::skip_files] != stops:
+            raise ValueError(f"{name} snapshots do not align with displacement in {solution_directory}")
+    values, times = [], []
+    for stop in stops:
+        force = np.loadtxt(fields["applied-neumann-force"][stop], delimiter=",", ndmin=2)
+        disp = np.loadtxt(fields["disp"][stop], delimiter=",", ndmin=2)
+        if force.shape != disp.shape or force.shape[1] != 3 or not np.isfinite(force).all():
+            raise ValueError(f"Invalid applied Neumann force at stop {stop}")
+        values.append(force.T)
+        times.append(float(np.loadtxt(fields["time"][stop])))
+    return np.stack(values, axis=-1), np.asarray(times)

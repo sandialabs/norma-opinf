@@ -3,6 +3,7 @@ import sys
 import os
 from copy import deepcopy
 from normaopinf.opinf.multi_reg import multi_regselect
+from normaopinf.opinf.exact_neumann import subtract_projected_neumann_force
 
 import numpy as np
 import opinf
@@ -155,6 +156,7 @@ def get_acceptable_opinf_settings():
   acceptable_settings['save-sideset-bases'] = [True, False]
   # How we scale boundary input snapshots (sideset displacement/force)
   acceptable_settings['input-scale'] = ['none','rms']
+  acceptable_settings['neumann-forcing'] = ['learned', 'exact-projection']
   return acceptable_settings
 
 
@@ -339,6 +341,7 @@ def check_valid_settings_for_getting_snapshots(opinf_settings):
 
 
 def check_valid_settings(opinf_settings):
+  opinf_settings.setdefault('neumann-forcing', 'learned')
   if 'input-scale' not in opinf_settings:
       opinf_settings['input-scale'] = 'none'
   if 'save-sideset-bases' not in opinf_settings:
@@ -404,6 +407,14 @@ def check_valid_settings(opinf_settings):
                 "Error processing OpInf settings: n-neurons-per-layer must be > 0"
             )
         check_valid_neural_network_training_settings(opinf_settings)
+
+  if opinf_settings['neumann-forcing'] == 'exact-projection':
+      if (opinf_settings['model-type'] != 'neural-network' or
+          opinf_settings['architecture']['model-structure'] != 'PsdLagrangianOperator' or
+          opinf_settings['forcing'] or 'mass-file' not in opinf_settings or
+          opinf_settings['trial-space-splitting-type'] != 'combined' or
+          opinf_settings['acceleration-computation-type'] != 'acceleration-snapshots'):
+          raise ValueError('Exact Neumann forcing requires SPSD NN-OpInf, forcing: false, mass-file, combined basis and acceleration snapshots')
 
 
 def get_example_opinf_settings():
@@ -672,6 +683,8 @@ def get_processed_snapshots(opinf_settings):
   velocity_snapshots = None
   acceleration_snapshots = None
   times = None
+  exact_neumann = opinf_settings.get('neumann-forcing') == 'exact-projection'
+  applied_neumann_forces = []
   for i in range(n_training_cases):
     cur_dir = opinf_settings['training-data-directories'][i]
 
@@ -691,6 +704,12 @@ def get_processed_snapshots(opinf_settings):
       skip_files=opinf_settings['training-skip-steps'],
     )
 
+    if exact_neumann:
+      force_in, force_times = normaopinf.readers.load_applied_neumann_force_csv_files(
+        cur_dir, base_name, opinf_settings['training-skip-steps'])
+      if not np.array_equal(force_times, times_in):
+        raise ValueError('Applied Neumann force times differ from displacement times')
+
     # Identify which DOFs are free
     free_dofs = normaopinf.readers.get_free_dofs(solution_directory=cur_dir, base_name=base_name)
     if i == 0:
@@ -708,6 +727,11 @@ def get_processed_snapshots(opinf_settings):
       velocity_snapshots_in = velocity_snapshots_in[...,0:stop_index]
       acceleration_snapshots_in = acceleration_snapshots_in[...,0:stop_index]
       times_in = times_in[0:stop_index]
+
+    if exact_neumann:
+      applied_neumann_forces.append(force_in[..., :len(times_in)])
+      if not np.all(free_dofs):
+        raise ValueError('Exact Neumann training requires all ROM DOFs free')
 
     # Add extra axis to handle case where we have multiple training directories
     displacement_snapshots_in = displacement_snapshots_in[:,:,None,:]
@@ -760,7 +784,10 @@ def get_processed_snapshots(opinf_settings):
 
   # Get sideset force snapshots (required for non-overlapping Schwarz)
   sideset_force_snapshots = {}
-  if len(force_sidesets) > 0:
+  if exact_neumann:
+    if disp_sidesets or len(force_sidesets) != 1:
+      raise ValueError('Exact Neumann training requires one Neumann Schwarz sideset and no Dirichlet sidesets')
+  if len(force_sidesets) > 0 and not exact_neumann:
     for i in range(n_training_cases):
       cur_dir = opinf_settings['training-data-directories'][i]
 
@@ -805,6 +832,8 @@ def get_processed_snapshots(opinf_settings):
   snapshots_dict['sideset_forces'] = sideset_force_snapshots
   snapshots_dict['free_dofs'] = free_dofs
   snapshots_dict['times'] = times
+  if exact_neumann:
+    snapshots_dict['applied_neumann_force'] = np.stack(applied_neumann_forces, axis=2)
   if "mass-file" in opinf_settings:
     snapshots_dict["mass_matrix"] = normaopinf.readers.read_mass_matrix_csv(
       opinf_settings["mass-file"]
@@ -946,6 +975,9 @@ def make_opinf_model_from_snapshots_dict(snapshots_dict, opinf_settings):
     sidesets = list(sideset_snapshots.keys())#get_bc_sidesets(input_yaml)
     sideset_force_snapshots = snapshots_dict.get('sideset_forces', {})
     force_sidesets = list(sideset_force_snapshots.keys())
+    exact_neumann = opinf_settings['neumann-forcing'] == 'exact-projection'
+    if exact_neumann and (sidesets or force_sidesets):
+        raise ValueError('Exact Neumann training must not include learned boundary inputs')
 
     input_scale_type = opinf_settings.get('input-scale', 'none')
     disp_input_scales = {}
@@ -1124,6 +1156,14 @@ def make_opinf_model_from_snapshots_dict(snapshots_dict, opinf_settings):
       else:
         uhat_ddots = romtools.rom.optimal_l2_projection(reshaped_snapshots, trial_space)
       uhat_ddots = np.reshape(uhat_ddots,(uhat_ddots.shape[0],snapshot_shape[2],snapshot_shape[3]))
+
+    if exact_neumann:
+        if 'applied_neumann_force' not in snapshots_dict:
+            raise ValueError('Missing actual applied Neumann force snapshots')
+        uhat_ddots = subtract_projected_neumann_force(
+            uhat_ddots, trial_space.get_basis(), snapshots_dict['applied_neumann_force'],
+            mass_matrix_dense, free_dofs)
+        print('Exact Neumann: subtracted projected physical force from acceleration targets')
 
     ####### POLYNOMIAL OPINF MODELS
     opinf_polynomial_models = ['linear','linear-symmetric','quadratic','cubic']
