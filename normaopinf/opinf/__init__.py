@@ -844,7 +844,7 @@ def get_processed_snapshots(opinf_settings):
       from scipy.io import mmread
       snapshots_dict["mass_matrix"] = sparse.csc_matrix(mmread(mass_path))
     else:
-      snapshots_dict["mass_matrix"] = normaopinf.readers.read_mass_matrix_csv(mass_path)
+      raise ValueError("mass-file must be a SciPy sparse NPZ or Matrix Market file")
 
 
   return snapshots_dict
@@ -1033,11 +1033,7 @@ def make_opinf_model_from_snapshots_dict(snapshots_dict, opinf_settings):
     mass_matrix = snapshots_dict.get("mass_matrix")
     mass_matrix_component_major = None
     if mass_matrix is not None:
-        if isinstance(mass_matrix, normaopinf.readers.COOData):
-            mass_matrix = sparse.coo_matrix((mass_matrix.vals, (mass_matrix.rows, mass_matrix.cols)),
-                                            shape=mass_matrix.shape).tocsc()
-        else:
-            mass_matrix = sparse.csc_matrix(mass_matrix)
+        mass_matrix = sparse.csc_matrix(mass_matrix)
         mass_matrix_component_major = prepare_mass_matrix(
             mass_matrix, displacement_snapshots.shape[0], displacement_snapshots.shape[1])
         if not np.isfinite(mass_matrix_component_major.data).all():

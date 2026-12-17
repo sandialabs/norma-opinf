@@ -33,6 +33,5 @@ Existing decks retain their prior behavior. End-to-end validation is pending.
 
 Use Norma's `mass matrix file: mass.npz` option on the FOM training
 subdomain and `basis inner product: mass` under the online ROM model.
-Sparse NPZ matrices remain sparse in the offline workflow; legacy CSV and
-Matrix Market are also accepted. The state projection uses the mass metric,
+Sparse NPZ matrices remain sparse in the offline workflow; Matrix Market is also accepted. The state projection uses the mass metric,
 whereas the applied force projection uses the unweighted transpose of the basis.
