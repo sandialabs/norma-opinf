@@ -229,8 +229,9 @@ class CubicOpInfRom:
     def advance_n_steps_newmark(self,un,udotn,uddotn,dt,n_steps,bc_hook):
         self.un_[:] = un[:]
         self.udotn_[:] = udotn[:]
+        self.uddotn_[:] = uddotn[:]
         for i in range(0,n_steps):
-          bcs = bc_hook(i)
+          bcs = bc_hook(i + 1)  # implicit step: inputs at the new time
           self.advance_newmark(dt,bcs)
           self.update_states_newmark()
         return self.u_history_
@@ -329,8 +330,9 @@ class QuadraticOpInfRom:
     def advance_n_steps_newmark(self,un,udotn,uddotn,dt,n_steps,bc_hook):
         self.un_[:] = un[:]
         self.udotn_[:] = udotn[:]
+        self.uddotn_[:] = uddotn[:]
         for i in range(0,n_steps):
-          bcs = bc_hook(i)
+          bcs = bc_hook(i + 1)  # implicit step: inputs at the new time
           self.advance_newmark(dt,bcs)
           self.update_states_newmark()
         return self.u_history_
@@ -391,7 +393,7 @@ class LinearOpInfRom:
         self.udotn_[:] = udotn[:]
         self.uddotn_[:] = uddotn[:]
         for i in range(0,n_steps):
-          bcs = bc_hook(i)
+          bcs = bc_hook(i + 1)  # implicit step: inputs at the new time
           self.advance_newmark(dt,bcs)
           self.update_states_newmark()
         return self.u_history_
